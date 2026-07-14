@@ -1,0 +1,146 @@
+import numpy as np
+import logging
+from collections import Counter
+from typing import List, Dict, Any
+import sys
+import os
+
+# Matris operasyonlarını içe aktar
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
+from src.evaluation.matrix_ops import calculate_iou_matrix
+
+logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
+
+class ErrorAnalyzer:
+    """
+    Modelin yanlış tahminlerini (FP, FN ve Karışıklıklar) 
+    kategorize eden ve istatistiksel rapor üreten analiz motoru.
+    """
+    
+    def __init__(self, iou_threshold: float = 0.5):
+        self.iou_threshold = iou_threshold
+        
+        # Hata istatistiklerini tutacak bellek sözlükleri
+        self.confused_fdis = []
+        self.confused_pathologies = []
+        self.false_positives = []
+        self.false_negatives = []
+        
+    def analyze_batch(self, predictions: List[Dict[str, Any]], ground_truths: List[Dict[str, Any]], image_id: str):
+        """Bir röntgendeki tahminleri gerçeklerle kıyaslayıp hataları günlüğe kaydeder."""
+        
+        if not ground_truths and not predictions:
+            return
+            
+        if not ground_truths and predictions:
+            for p in predictions:
+                self.false_positives.append({"img": image_id, "pred": p, "reason": "Hayalet Tespit (Gerçekte yok)"})
+            return
+            
+        if not predictions and ground_truths:
+            for gt in ground_truths:
+                self.false_negatives.append({"img": image_id, "gt": gt, "reason": "Tamamen Kaçırıldı"})
+            return
+
+        pred_boxes = np.array([p["bbox"] for p in predictions])
+        gt_boxes = np.array([g["bbox"] for g in ground_truths])
+
+        # O(1) hızında IoU Matrisi
+        iou_matrix = calculate_iou_matrix(pred_boxes, gt_boxes)
+        
+        matched_gt = set()
+        matched_pred = set()
+
+        # 1. Konum olarak eşleşenleri bul (Kutu doğru yerde mi?)
+        for p_idx, pred in enumerate(predictions):
+            best_iou = 0.0
+            best_gt_idx = -1
+            
+            for gt_idx, gt in enumerate(ground_truths):
+                if gt_idx not in matched_gt and iou_matrix[p_idx, gt_idx] > self.iou_threshold:
+                    if iou_matrix[p_idx, gt_idx] > best_iou:
+                        best_iou = iou_matrix[p_idx, gt_idx]
+                        best_gt_idx = gt_idx
+            
+            if best_gt_idx != -1:
+                matched_gt.add(best_gt_idx)
+                matched_pred.add(p_idx)
+                gt = ground_truths[best_gt_idx]
+                
+                # Konum doğru, peki etiketler doğru mu? (Karışıklık Analizi)
+                if pred["fdi"] != gt["fdi"]:
+                    self.confused_fdis.append((gt["fdi"], pred["fdi"]))
+                
+                if pred["pathology"] != gt["pathology"]:
+                    self.confused_pathologies.append((gt["pathology"], pred["pathology"]))
+            else:
+                # Konum hiç uyuşmadıysa Yanlış Pozitiftir (FP)
+                self.false_positives.append({"img": image_id, "pred": pred, "reason": "Alakasız Konumda Tespit (IoU Düşük)"})
+
+        # 2. Hiç eşleşmeyen gerçekler (FN)
+        for gt_idx, gt in enumerate(ground_truths):
+            if gt_idx not in matched_gt:
+                self.false_negatives.append({"img": image_id, "gt": gt, "reason": "Kutu bulunamadı veya IoU yetersiz"})
+
+    def generate_error_report(self) -> str:
+        """Toplanan hataları derleyip okunabilir bir analiz raporuna dönüştürür."""
+        report = []
+        report.append("="*50)
+        report.append("  YAPAY ZEKA HATA ANALİZ VE KÖK NEDEN RAPORU")
+        report.append("="*50)
+        
+        # FDI Karışıklıkları
+        report.append("\n[1] EN ÇOK KARIŞTIRILAN DİŞ NUMARALARI (Gerçek -> Tahmin)")
+        if not self.confused_fdis:
+            report.append("  > FDI numaralarında karışıklık tespit edilmedi.")
+        else:
+            fdi_counts = Counter(self.confused_fdis).most_common(5)
+            for (gt_fdi, pred_fdi), count in fdi_counts:
+                report.append(f"  > Gerçek: {gt_fdi} | Modelin Tahmini: {pred_fdi} (Frekans: {count} kez)")
+                
+        # Patoloji Karışıklıkları
+        report.append("\n[2] EN ÇOK KARIŞTIRILAN PATOLOJİLER (Gerçek -> Tahmin)")
+        if not self.confused_pathologies:
+            report.append("  > Patoloji sınıflarında karışıklık tespit edilmedi.")
+        else:
+            path_counts = Counter(self.confused_pathologies).most_common(5)
+            for (gt_path, pred_path), count in path_counts:
+                report.append(f"  > Gerçek: {gt_path} | Modelin Tahmini: {pred_path} (Frekans: {count} kez)")
+                
+        # False Positives
+        report.append(f"\n[3] YANLIŞ POZİTİF (FP) ÖZETİ (Toplam: {len(self.false_positives)})")
+        report.append("  Olası Neden: Model arka plan gürültüsünü (örn. kemik trabeküllerini) hastalık sanıyor.")
+        
+        # False Negatives
+        report.append(f"\n[4] YANLIŞ NEGATİF (FN) ÖZETİ (Toplam: {len(self.false_negatives)})")
+        report.append("  Olası Neden: Çok küçük lezyonlar veya düşük kontrast (Aşama 3 CLAHE optimizasyonu önerilir).")
+
+        report.append("="*50)
+        return "\n".join(report)
+
+# --- AŞAMA 14 KABUL KRİTERİ TEST BLOKU ---
+if __name__ == "__main__":
+    analyzer = ErrorAnalyzer()
+
+    # Senaryo: Gerçekte 48 numarada Çürük, 37'de Derin Çürük var.
+    mock_gts = [
+        {"bbox": [10, 10, 50, 50], "fdi": 48, "pathology": "Caries"},
+        {"bbox": [100, 100, 150, 150], "fdi": 37, "pathology": "Deep Caries"}
+    ]
+    
+    # Model Tahminleri (Kasten yanlışlar içeriyor)
+    mock_preds = [
+        # Kutu aynı yerde (IoU yüksek) ama 48 yerine 47, Caries yerine Deep Caries demiş (KARIŞIKLIK)
+        {"bbox": [11, 11, 49, 49], "fdi": 47, "pathology": "Deep Caries", "conf": 0.8},
+        # Kutu aynı yerde ama Deep Caries yerine Caries demiş (KARIŞIKLIK)
+        {"bbox": [102, 102, 148, 148], "fdi": 37, "pathology": "Caries", "conf": 0.9},
+        # Tamamen alakasız yerde uydurma diş (YANLIŞ POZİTİF)
+        {"bbox": [300, 300, 350, 350], "fdi": 21, "pathology": "Impacted Teeth", "conf": 0.6}
+    ]
+
+    # Analizi çalıştır (Sanki birden fazla resim işliyormuş gibi 3 kez aynı hatayı verelim ki sayaç artsın)
+    for i in range(3):
+        analyzer.analyze_batch(mock_preds, mock_gts, image_id=f"hasta_00{i}.jpg")
+    
+    rapor = analyzer.generate_error_report()
+    print(rapor)
